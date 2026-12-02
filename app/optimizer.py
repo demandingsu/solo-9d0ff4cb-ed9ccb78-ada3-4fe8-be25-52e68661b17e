@@ -103,16 +103,15 @@ def _enum_arrangements(paintings, points, wall_width):
     return results
 
 
-def solve(wall_width, points, shows):
-    """求两档联排的最优方案。
+def _prepare(wall_width, points, shows):
+    """校验输入并完成两档各自的合法排法枚举。
 
-    参数 show 为长度 2 的列表。返回 dict：
-      wall_width, points（原样回传，附序号）,
-      shows: [{name, paintings: [{width, pin, point_index, point_id, left, right}]}],
-      used_mask, new_mask, reuse_mask,
-      used_points, new_points, reuse_points,
-      new_hole_count, reused_hole_count, used_count
-    无解时抛出 PlanError，并附带是哪一档排不下。
+    返回上下文：
+      pts        —— 带序号的 Point 列表
+      per_show   —— 每项 (paintings, name, mask_to_placed)
+                     mask_to_placed 保留每种挂点集合的一种排布，
+                     并按 DFS 首次发现顺序排列（确定性）
+      existing_mask —— 提交时已有孔的位掩码
     """
     if not (isinstance(wall_width, (int, float)) and wall_width > 0):
         raise PlanError("墙宽必须为正数")
@@ -146,20 +145,12 @@ def solve(wall_width, points, shows):
         per_show.append((paintings, show.get("name") or f"第 {si + 1} 档", best_by_mask))
 
     existing_mask = sum(1 << i for i, pt in enumerate(pts) if pt.has_hole)
+    return pts, per_show, existing_mask
 
-    best = None  # (新增孔数, 使用点数, 联排位掩码, 两档排布)
-    for mask_a, placed_a in per_show[0][2].items():
-        for mask_b, placed_b in per_show[1][2].items():
-            used = mask_a | mask_b
-            new = used & ~existing_mask
-            new_count = new.bit_count()
-            used_count = used.bit_count()
-            key = (new_count, used_count, used)
-            if best is None or key < best[0]:
-                best = (key, used, new, used & existing_mask, placed_a, placed_b)
 
-    (_, used_mask, new_mask, reuse_mask, placed_a, placed_b) = best
-
+def _build_view(wall_width, pts, per_show, used_mask, new_mask, reuse_mask,
+                placed_a, placed_b, existing_mask):
+    """把选中的两档排布组装成页面使用的结果视图（与历史 solve 输出同构）。"""
     show_results = []
     for si, placed in enumerate((placed_a, placed_b)):
         paintings, name, _ = per_show[si]
@@ -176,7 +167,7 @@ def solve(wall_width, points, shows):
                     "x": pt.x,
                     "left": pt.x - painting.width / 2.0,
                     "right": pt.x + painting.width / 2.0,
-                    "has_hole": pt.has_hole,
+                    "has_hole": bool(existing_mask & (1 << point_idx)),
                 }
             )
         show_results.append(item)
@@ -187,7 +178,7 @@ def solve(wall_width, points, shows):
                 "id": pts[i].id,
                 "index": i,
                 "x": pts[i].x,
-                "has_hole": pts[i].has_hole,
+                "has_hole": bool(existing_mask & (1 << i)),
             }
             for i in range(len(pts))
             if mask & (1 << i)
@@ -196,7 +187,8 @@ def solve(wall_width, points, shows):
     return {
         "wall_width": wall_width,
         "points": [
-            {"id": pt.id, "index": i, "x": pt.x, "has_hole": pt.has_hole}
+            {"id": pt.id, "index": i, "x": pt.x,
+             "has_hole": bool(existing_mask & (1 << i))}
             for i, pt in enumerate(pts)
         ],
         "shows": show_results,
@@ -210,3 +202,89 @@ def solve(wall_width, points, shows):
         "reused_hole_count": reuse_mask.bit_count(),
         "used_count": used_mask.bit_count(),
     }
+
+
+def analyze(wall_width, points, shows):
+    """一次枚举完成两件事：
+
+    1. ``view``：提交孔况下的最优联排结果（服务端首联排，即“原来完整联排”）；
+    2. ``catalog``：交给浏览器的联排候选目录。
+
+    孔况勾选变化时，浏览器只对 catalog 中**已配对好的联排方案**重新打分，
+    不再枚举各档排法、也不再做两档笛卡尔积。
+
+    候选压缩（对选择规则无损）：客户端排序键为
+    ``(新增孔数, 使用点数, 是否原始联排, 并集掩码, 序号)``。
+    前两项只取决于两档并集掩码 U，因此每个不同的 U 只保留一个代表方案；
+    但原始联排 O 所属的 U 强制保留 O 本身——这样平局时客户端一定能选回
+    与原始完整联排完全相同的挂画位置。可证明该压缩对任意孔况掩码的
+    胜者都与全量笛卡尔积一致。
+    """
+    pts, per_show, existing_mask = _prepare(wall_width, points, shows)
+
+    # union_mask -> [mask_a, mask_b]，保留该并集首次出现的配对
+    reps = {}
+    original = None  # (key, used, new, reuse, placed_a, placed_b, ma, mb)
+    original_key = None
+    pair_count = 0
+
+    masks_a = per_show[0][2]
+    masks_b = per_show[1][2]
+    for ma, placed_a in masks_a.items():
+        for mb, placed_b in masks_b.items():
+            pair_count += 1
+            used = ma | mb
+            if used not in reps:
+                reps[used] = [ma, mb]
+            new_mask = used & ~existing_mask
+            key = (new_mask.bit_count(), used.bit_count(), used)
+            if original_key is None or key < original_key:
+                original_key = key
+                original = (
+                    key, used, new_mask, used & existing_mask,
+                    placed_a, placed_b, ma, mb,
+                )
+
+    (_, used_mask, new_mask, reuse_mask, placed_a, placed_b,
+     orig_ma, orig_mb) = original
+
+    # 原始联排作为其并集掩码的代表，确保客户端平局锚点不被同 U 的其他配对顶替
+    reps[used_mask] = [orig_ma, orig_mb]
+    plans = [[a, b] for a, b in reps.values()]
+    original_id = next(i for i, (a, b) in enumerate(plans) if a == orig_ma and b == orig_mb)
+
+    view = _build_view(
+        wall_width, pts, per_show, used_mask, new_mask, reuse_mask,
+        placed_a, placed_b, existing_mask,
+    )
+    catalog = {
+        "wallWidth": wall_width,
+        "pointCount": len(pts),
+        "points": [{"i": i, "x": pts[i].x, "hole": bool(existing_mask & (1 << i))}
+                   for i in range(len(pts))],
+        "shows": [
+            {"name": name, "widths": [p.width for p in paintings]}
+            for paintings, name, _ in per_show
+        ],
+        "existingMask": existing_mask,
+        "originalId": original_id,
+        # 每项是一对“各档使用挂点序号位掩码”，第 k 个置位对应该档第 k 幅画
+        "plans": plans,
+        "pairCount": pair_count,
+        "unionCount": len(plans),
+    }
+    return {"view": view, "catalog": catalog}
+
+
+def solve(wall_width, points, shows):
+    """求两档联排的最优方案（兼容旧调用方/测试的视图结构）。
+
+    返回 dict：
+      wall_width, points（原样回传，附序号）,
+      shows: [{name, paintings: [{width, pin, point_index, point_id, left, right}]}],
+      used_mask, new_mask, reuse_mask,
+      used_points, new_points, reuse_points,
+      new_hole_count, reused_hole_count, used_count
+    无解时抛出 PlanError，并附带是哪一档排不下。
+    """
+    return analyze(wall_width, points, shows)["view"]

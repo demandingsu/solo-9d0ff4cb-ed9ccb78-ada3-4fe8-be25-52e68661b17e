@@ -1,4 +1,10 @@
-"""画展联排打孔规划 —— Flask 入口。"""
+"""画展联排打孔规划 —— Flask 入口。
+
+服务端只在“提交/重新联排”时枚举两档合法排法并生成候选目录；
+联排页上勾选/取消「已有孔」完全由浏览器基于该目录即时重排，
+不再请求服务端。会话中只保存小规模的输入快照，便于刷新后重建目录；
+排不下时立即清除旧结果与输入快照，任何孔况勾选都无法带回旧单。
+"""
 
 from __future__ import annotations
 
@@ -7,7 +13,7 @@ import re
 
 from flask import Flask, flash, render_template, request, session
 
-from .optimizer import MAX_PAINTINGS, MAX_POINTS, PlanError, solve
+from .optimizer import MAX_PAINTINGS, MAX_POINTS, PlanError, analyze
 
 POINT_X_RE = re.compile(r"^point_x_(\d+)$")
 PAINT_RE = re.compile(r"^paint_width_([01])_(\d+)$")
@@ -82,40 +88,76 @@ def parse_form(form):
         echo_shows.append({"name": name, "paintings": echo_paintings})
 
     echo = {"wall_width": wall_width, "points": points, "shows": echo_shows}
-    return wall_width, points, shows, echo
+    clean_input = {"wall_width": wall_width, "points": points, "shows": shows}
+    return wall_width, points, shows, echo, clean_input
 
 
 def create_app():
     app = Flask(__name__)
     app.secret_key = os.environ.get("SECRET_KEY", "dev-secret-key-change-me")
 
+    def _render_index(plan, echo, catalog, sample=None):
+        return render_template(
+            "index.html", plan=plan, echo=echo, catalog=catalog, sample=sample
+        )
+
     @app.route("/", methods=["GET", "POST"])
     def index():
-        plan = session.get("plan")
-        echo = session.pop("echo", None)
-        sample = None
-
         if request.method == "POST":
-            plan = None  # 先撤掉旧施工结果：排不出就不保留任何旧方案
+            echo = None
             try:
-                wall_width, points, shows, echo = parse_form(request.form)
-                plan = solve(wall_width, points, shows)
-                session["plan"] = plan
+                wall_width, points, shows, echo, clean_input = parse_form(request.form)
+                package = analyze(wall_width, points, shows)
+                plan = package["view"]
+                catalog = package["catalog"]
+                # 会话只存小规模输入快照与表单回填数据（不存完整结果/目录，
+                # 避免 16 挂点大场景下 Cookie 超过浏览器 4KB 上限）；
+                # 刷新页面时用 last_input 重建结果与候选目录，孔况重排仍可用。
+                session["last_input"] = clean_input
                 session["echo"] = echo
                 flash(
                     f"联排完成：新增孔 {plan['new_hole_count']} 个，"
-                    f"复用已有孔 {plan['reused_hole_count']} 个。",
+                    f"复用已有孔 {plan['reused_hole_count']} 个。"
+                    "核对墙上孔况时直接勾选/取消「已有孔」，结果即时重排。",
                     "ok",
                 )
+                return _render_index(plan, echo, catalog)
             except PlanError as exc:
-                session.pop("plan", None)  # 撤掉旧施工结果
+                # 先撤掉旧施工结果与输入快照：排不出就不保留任何旧方案，
+                # 页面也不输出候选目录，勾孔况不可能带回旧单。
+                session.pop("last_input", None)
                 flash(f"排不下，已撤掉上次施工结果：{exc}", "error")
-            return render_template("index.html", plan=plan, echo=echo, sample=sample)
+                return _render_index(None, echo, None)
 
+        # GET /?clear=1 —— 「清空表单」：连会话里的上次结果一起清掉
+        if request.args.get("clear") == "1":
+            session.pop("last_input", None)
+            session.pop("echo", None)
+            return _render_index(None, None, None)
+
+        # GET /?sample=1 —— 填入示例数据（与旧结果不匹配，撤掉旧联排）
         if request.args.get("sample") == "1":
-            sample = SAMPLE_DATA
-            echo = sample
-        return render_template("index.html", plan=plan, echo=echo, sample=sample)
+            session.pop("last_input", None)
+            return _render_index(None, SAMPLE_DATA, None, sample=SAMPLE_DATA)
+
+        # 普通 GET（含联排后刷新）：用会话快照重建完整页面与候选目录
+        echo = session.pop("echo", None)
+        catalog = None
+        plan = None
+        last_input = session.get("last_input")
+        if last_input:
+            try:
+                package = analyze(
+                    last_input["wall_width"],
+                    last_input["points"],
+                    last_input["shows"],
+                )
+                plan = package["view"]
+                catalog = package["catalog"]
+            except PlanError:
+                session.pop("last_input", None)
+                plan = None
+        return _render_index(plan, echo, catalog)
 
     return app
 

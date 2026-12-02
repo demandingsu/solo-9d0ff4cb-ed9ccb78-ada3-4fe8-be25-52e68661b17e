@@ -66,7 +66,7 @@ def test_impossible_layout_clears_old_plan(client):
     good = sample_form()
     client.post("/", data=good)
     with client.session_transaction() as sess:
-        assert "plan" in sess
+        assert "last_input" in sess  # 输入快照用于刷新重建联排
 
     # 改成排不下的输入：首展 4 幅宽 200 的画，墙宽 400 且只有 6 个挂点
     bad = sample_form()
@@ -78,7 +78,7 @@ def test_impossible_layout_clears_old_plan(client):
     assert "已撤掉上次施工结果" in body
     assert "打孔单" not in body
     with client.session_transaction() as sess:
-        assert "plan" not in sess
+        assert "last_input" not in sess
 
 
 def test_bad_pin_rejected(client):
@@ -87,7 +87,7 @@ def test_bad_pin_rejected(client):
     resp = client.post("/", data=data)
     assert "挂点不存在" in resp.data.decode()
     with client.session_transaction() as sess:
-        assert "plan" not in sess
+        assert "last_input" not in sess
 
 
 def test_validation_errors(client):
